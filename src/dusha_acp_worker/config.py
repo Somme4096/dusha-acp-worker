@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 @dataclass
@@ -31,10 +34,28 @@ class DushaConfig:
         return self.token or os.environ.get(self.token_env, "")
 
 
+def is_loopback(host: str) -> bool:
+    if host in LOOPBACK:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@dataclass
+class ServerConfig:
+    enabled: bool = True
+    hosts: list[str] = field(default_factory=lambda: ["127.0.0.1", "tailscale"])
+    port: int = 8768
+    history_limit: int = 200
+
+
 @dataclass
 class Config:
     discord: DiscordConfig = field(default_factory=DiscordConfig)
     dusha: DushaConfig = field(default_factory=DushaConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
     debounce_seconds: float = 2.0
     state_file: str = "state.json"
     base_dir: Path = field(default_factory=Path.cwd)
@@ -58,7 +79,9 @@ def parse(raw: dict[str, Any], base_dir: Path) -> Config:
     raw = dict(raw)
     if "agent" in raw:
         raise ValueError("'agent' moved to the acp plugin of dusha-plugin-collections, see the README")
-    sections = {"discord": DiscordConfig, "dusha": DushaConfig}
+    raw_server = raw.get("server")
+    explicit_hosts = isinstance(raw_server, dict) and "hosts" in raw_server
+    sections = {"discord": DiscordConfig, "dusha": DushaConfig, "server": ServerConfig}
     parts = {name: _section(kind, raw.pop(name, {}), name) for name, kind in sections.items()}
     config = _section(Config, raw, "config")
     for name, value in parts.items():
@@ -66,6 +89,18 @@ def parse(raw: dict[str, Any], base_dir: Path) -> Config:
     config.base_dir = base_dir
     if not config.dusha.url:
         raise ValueError("'dusha.url' is required, it runs the agent")
+    if not isinstance(config.server.hosts, list) or not all(
+        isinstance(item, str) and item.strip() for item in config.server.hosts
+    ):
+        raise ValueError("'server.hosts' must be a list of non-empty host strings")
+    if not 0 <= config.server.port <= 65535:
+        raise ValueError("'server.port' must be between 0 and 65535")
+    if config.server.history_limit < 0:
+        raise ValueError("'server.history_limit' must be >= 0")
+    if config.server.enabled and not config.dusha.resolved_token():
+        if explicit_hosts and any(not is_loopback(item) for item in config.server.hosts):
+            raise ValueError("'server.hosts' requires a dusha token for non-loopback addresses")
+        config.server.hosts = ["127.0.0.1"]
     return config
 
 

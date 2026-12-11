@@ -12,6 +12,7 @@ from discord import app_commands
 from .bridge import Bridge, Image
 from .config import Config
 from .dusha import Dusha
+from .server import WorkerServer
 
 logger = logging.getLogger("dusha_acp_worker.discord")
 
@@ -56,12 +57,15 @@ class DiscordChat(discord.Client):
         super().__init__(intents=intents)
         self.config = config
         self.bridge = Bridge(config, self, Dusha(config.dusha))
+        self.server = WorkerServer(config, self.bridge) if config.server.enabled else None
         self._proactive: asyncio.Task[None] | None = None
         self.tree = app_commands.CommandTree(self)
         for command in self._commands():
             self.tree.add_command(command)
 
     async def setup_hook(self) -> None:
+        if self.server is not None:
+            await self.server.start()
         self._proactive = asyncio.create_task(self.bridge.run_proactive())
         if self.config.discord.sync_commands:
             synced = await self.tree.sync()
@@ -116,6 +120,8 @@ class DiscordChat(discord.Client):
     async def close(self) -> None:
         if self._proactive is not None:
             self._proactive.cancel()
+        if self.server is not None:
+            await self.server.close()
         await self.bridge.close()
         await super().close()
 

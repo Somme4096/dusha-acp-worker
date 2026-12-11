@@ -10,6 +10,12 @@
     "consumer": "dusha-acp-worker",
     "poll_interval_seconds": 30
   },
+  "server": {
+    "enabled": true,
+    "hosts": ["127.0.0.1", "tailscale"],
+    "port": 8768,
+    "history_limit": 200
+  },
   "debounce_seconds": 2,
   "state_file": "state.json"
 }

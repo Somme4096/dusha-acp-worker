@@ -58,6 +58,10 @@ headers = { X-Companion-Token = "${DUSHA_TOKEN}" }
 | `dusha.harness` | `discord` | Harness name, used for proactive polls and conversation ids. Match `X-Harness`. |
 | `dusha.consumer` | `dusha-acp-worker` | Consumer name for proactive leases. |
 | `dusha.poll_interval_seconds` | `30` | Minimum 5. |
+| `server.enabled` | `true` | Expose the multi-client HTTP, SSE, and WebSocket server. |
+| `server.hosts` | `["127.0.0.1", "tailscale"]` | Addresses to bind (`"tailscale"` expands to local Tailscale IPs, falls back to `["127.0.0.1"]` without a `dusha` token). |
+| `server.port` | `8768` | Port for `/health`, `/channels`, `/events`, `/send`, and `/ws`. |
+| `server.history_limit` | `200` | Recent events kept in memory for `?history=N` replay. |
 | `debounce_seconds` | `2` | Messages that arrive this close together go to the agent as one turn. |
 | `state_file` | `state.json` | Each channel's conversation, and which conversation each session belongs to for `/resume`. |
 
@@ -86,6 +90,10 @@ Needs [better_proactive](https://github.com/Somme4096/dusha-plugin-collections/t
 ## Voice clips
 
 When [voice](https://github.com/Somme4096/dusha-plugin-collections/tree/main/voice) holds a clip for a `discord:` route, the worker uploads it to that DM as a file after each turn and on every proactive poll, then deletes it from the server. A clip that can't be sent stays there and is retried until voice's `clip_ttl_seconds`.
+
+## Multi-client access
+
+When `server.enabled` is true, external clients can read and write alongside Discord over HTTP/SSE (`GET /events`, `POST /send`, `POST /channels/{id}/send`, `GET /channels`) or WebSocket (`GET /ws`). Authentication inherits the `dusha` token (`X-Companion-Token` or `Authorization: Bearer <token>`), while `GET /health` stays public. Non-loopback binds (including `"tailscale"`) require a resolved `dusha` token.
 
 ## Develop
 

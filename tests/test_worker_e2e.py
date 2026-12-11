@@ -5,7 +5,13 @@ import base64
 import json
 import socket
 
+import aiohttp
+import httpx
+import pytest
+
 from dusha_acp_worker.bridge import Image
+from dusha_acp_worker.config import parse
+from dusha_acp_worker.server import tailscale_ips
 
 DM = 4242
 
@@ -205,3 +211,162 @@ async def test_where_and_here_show_and_pin_the_device(harness):
     assert harness.chat.texts()[-1].startswith("/here failed: unknown device 'nowhere'")
     await bridge.handle(DM, "/here auto")
     assert harness.chat.texts()[-1].startswith("Following presence, running on ")
+
+
+async def test_server_inherits_dusha_auth_and_rejects_unauthenticated_clients(harness, monkeypatch):
+    monkeypatch.delenv("DUSHA_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="dusha token"):
+        parse({"dusha": {"url": harness.hub.url}, "server": {"hosts": ["tailscale"]}}, harness.tmp_path)
+
+    _, server = await harness.start_server()
+    base = server.urls[0]
+    async with httpx.AsyncClient() as client:
+        assert (await client.get(f"{base}/health")).status_code == 200
+        assert (await client.get(f"{base}/channels")).status_code == 401
+        assert (await client.post(f"{base}/send", json={"channel_id": DM, "text": "hi"})).status_code == 401
+        assert (await client.get(f"{base}/events")).status_code == 401
+        assert (
+            await client.get(f"{base}/channels", headers={"X-Companion-Token": "wrong"})
+        ).status_code == 401
+        assert (
+            await client.get(f"{base}/channels", headers={"X-Companion-Token": "secret"})
+        ).status_code == 200
+        assert (
+            await client.get(f"{base}/channels", headers={"Authorization": "Bearer secret"})
+        ).status_code == 200
+
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.WSServerHandshakeError) as exc_info:
+            await session.ws_connect(f"{base}/ws")
+        assert exc_info.value.status == 401
+
+
+async def test_multiple_clients_read_and_write_simultaneously(harness):
+    bridge, server = await harness.start_server()
+    base = server.urls[0]
+    headers = {"X-Companion-Token": "secret"}
+    sse_events: list[dict] = []
+    ws_events: list[dict] = []
+
+    async def read_sse() -> None:
+        async with httpx.AsyncClient(timeout=None) as client:
+            async with client.stream("GET", f"{base}/events", headers=headers) as response:
+                assert response.status_code == 200
+                async for line in response.aiter_lines():
+                    if line.startswith("data:"):
+                        sse_events.append(json.loads(line[5:]))
+
+    async with aiohttp.ClientSession() as session:
+        async with session.ws_connect(f"{base}/ws", headers=headers) as ws:
+            sse_task = asyncio.create_task(read_sse())
+
+            async def read_ws() -> None:
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        ws_events.append(json.loads(msg.data))
+
+            ws_task = asyncio.create_task(read_ws())
+            await asyncio.sleep(0.05)
+            try:
+                await bridge.handle(DM, "from discord")
+                await harness.until(lambda: len(harness.chat.sent) == 1)
+
+                async with httpx.AsyncClient() as client:
+                    reply = await client.post(
+                        f"{base}/channels/{DM}/send",
+                        headers=headers,
+                        json={"text": "from http", "source": "cli"},
+                    )
+                    assert reply.status_code == 200
+                    assert reply.json() == {"ok": True, "channel_id": DM}
+                await harness.until(lambda: len(harness.chat.sent) == 2)
+
+                await ws.send_json({"text": "from ws", "source": "web"})
+                await harness.until(lambda: len(harness.chat.sent) == 3)
+
+                async with httpx.AsyncClient() as client:
+                    channels = (await client.get(f"{base}/channels", headers=headers)).json()["channels"]
+                    assert len(channels) == 1 and channels[0]["channel_id"] == DM
+                    cmd = await client.post(f"{base}/send", headers=headers, json={"text": "/where"})
+                    assert cmd.status_code == 200
+                    assert cmd.json()["reply"].startswith("Running on ")
+
+                await harness.until(
+                    lambda: sum(1 for item in sse_events if item.get("event") == "done") == 3
+                    and sum(1 for item in ws_events if item.get("event") == "done") == 3
+                )
+            finally:
+                sse_task.cancel()
+                await ws.close()
+                await asyncio.gather(sse_task, ws_task, return_exceptions=True)
+
+    assert harness.chat.texts() == ["echo: from discord", "echo: from http", "echo: from ws"]
+    assert [item["text"] for item in sse_events if item["event"] == "input"] == [
+        "from discord",
+        "from http",
+        "from ws",
+    ]
+    assert [item["source"] for item in ws_events if item.get("event") == "input"] == [
+        "discord",
+        "cli",
+        "web",
+    ]
+    assert any(item.get("event") == "command" and item["command"] == "where" for item in ws_events)
+
+    async with aiohttp.ClientSession() as session:
+        async with session.ws_connect(f"{base}/ws?history=20", headers=headers) as replay_ws:
+            first = await replay_ws.receive_json(timeout=2)
+            assert first["channel_id"] == DM
+
+
+async def test_second_client_steers_active_turn_over_http(harness):
+    _, server = await harness.start_server()
+    base = server.urls[0]
+    headers = {"X-Companion-Token": "secret"}
+    events: list[dict] = []
+
+    async with aiohttp.ClientSession() as session:
+        async with session.ws_connect(f"{base}/ws", headers=headers) as ws:
+            async def reader() -> None:
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        events.append(json.loads(msg.data))
+
+            task = asyncio.create_task(reader())
+            try:
+                await ws.send_json({"channel_id": DM, "text": "be slow", "source": "web"})
+                await harness.until(lambda: harness.records("prompt"))
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(
+                        f"{base}/send",
+                        headers=headers,
+                        json={"text": "actually, steer", "source": "cli"},
+                    )
+                    assert response.status_code == 200
+                await harness.until(lambda: any(item.get("event") == "done" for item in events))
+            finally:
+                await ws.close()
+                await task
+
+    assert any(item.get("event") == "steered" for item in events)
+    assert harness.chat.texts() == ["echo: actually, steer"]
+
+
+async def test_server_binds_tailscale_ips_with_dusha_auth(harness):
+    ips = tailscale_ips()
+    hosts = ["tailscale"] if ips else ["127.0.0.1", "tailscale"]
+    _, server = await harness.start_server(hosts=hosts)
+    if ips:
+        assert all(host in ips for host, _ in server.bound)
+    else:
+        assert server.bound[0][0] == "127.0.0.1"
+    base = server.urls[0]
+    async with httpx.AsyncClient() as client:
+        assert (await client.get(f"{base}/channels")).status_code == 401
+        response = await client.post(
+            f"{base}/send",
+            headers={"X-Companion-Token": "secret"},
+            json={"channel_id": DM, "text": "over tailscale", "source": "tailnet"},
+        )
+        assert response.status_code == 200
+    await harness.until(lambda: harness.chat.texts() == ["echo: over tailscale"])

@@ -20,6 +20,7 @@ from dusha.config import AppConfig, ExternalPluginConfig
 from dusha_acp_worker.bridge import Bridge
 from dusha_acp_worker.config import parse
 from dusha_acp_worker.dusha import Dusha
+from dusha_acp_worker.server import WorkerServer
 
 FAKE = Path(__file__).with_name("fake_agent.py")
 PLUGINS = Path(
@@ -146,18 +147,35 @@ class Harness:
         self.dusha = FakeDusha()
         self.hub = Hub(tmp_path / "hub", self.log)
         self.bridge: Bridge | None = None
+        self.server: WorkerServer | None = None
 
-    def start(self) -> Bridge:
-        raw = {
+    def start(self, **overrides: Any) -> Bridge:
+        raw: dict[str, Any] = {
             "dusha": {"url": self.hub.url, "token": "secret", "consumer": "worker"},
             "debounce_seconds": 0.2,
+            **overrides,
         }
         config = parse(raw, self.tmp_path)
         self.bridge = Bridge(config, self.chat, Dusha(config.dusha, transport=Split(self.dusha)))
         return self.bridge
 
+    async def start_server(
+        self, hosts: list[str] | None = None, token: str = "secret", **server_options: Any
+    ) -> tuple[Bridge, WorkerServer]:
+        server_cfg = {"hosts": hosts or ["127.0.0.1"], "port": 0, **server_options}
+        bridge = self.start(
+            dusha={"url": self.hub.url, "token": token, "consumer": "worker"},
+            server=server_cfg,
+        )
+        self.server = WorkerServer(bridge.config, bridge)
+        await self.server.start()
+        return bridge, self.server
+
     async def restart(self) -> Bridge:
         assert self.bridge is not None
+        if self.server is not None:
+            await self.server.close()
+            self.server = None
         await self.bridge.close()
         return self.start()
 
@@ -179,6 +197,8 @@ class Harness:
 async def harness(tmp_path):
     harness = Harness(tmp_path)
     yield harness
+    if harness.server is not None:
+        await harness.server.close()
     if harness.bridge is not None:
         await harness.bridge.close()
     harness.hub.close()

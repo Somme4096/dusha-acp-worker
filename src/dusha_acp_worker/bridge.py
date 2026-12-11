@@ -6,9 +6,11 @@ import contextlib
 import json
 import logging
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from .config import Config
@@ -71,6 +73,9 @@ class Bridge:
         self.channels: dict[int, Channel] = {}
         self.state = self._load_state()
         self.clip_lock = asyncio.Lock()
+        self.history: deque[dict[str, Any]] = deque(maxlen=config.server.history_limit)
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._seq = 0
         self.commands: dict[str, Callable[[Channel, str], Awaitable[str]]] = {
             "new": self._new,
             "stop": self._stop,
@@ -84,24 +89,86 @@ class Bridge:
             "help": lambda channel, _: self._help(),
         }
 
-    async def handle(self, channel_id: int, text: str, images: list[Image] | None = None) -> None:
+    async def handle(
+        self,
+        channel_id: int,
+        text: str,
+        images: list[Image] | None = None,
+        source: str = "discord",
+    ) -> str | None:
         name, _, rest = text.strip().partition(" ")
         if name.startswith("/") and name[1:].lower() in self.commands and not images:
-            await self.chat.send(channel_id, await self.command(channel_id, name[1:].lower(), rest.strip()))
-            return
+            reply = await self.command(channel_id, name[1:].lower(), rest.strip(), source=source)
+            if source == "discord":
+                await self.chat.send(channel_id, reply)
+            return reply
         channel = self._channel(channel_id)
         incoming = Incoming(text, list(images or []))
+        self._emit(channel_id, "input", source=source, text=text, images=len(incoming.images))
         if channel.busy and not channel.inbox and await self._steer(channel, incoming):
-            return
+            return None
         channel.inbox.append(incoming)
         channel.wake.set()
+        return None
 
-    async def command(self, channel_id: int, name: str, argument: str = "") -> str:
+    async def command(self, channel_id: int, name: str, argument: str = "", source: str = "discord") -> str:
         try:
-            return await self.commands[name](self._channel(channel_id), argument)
+            reply = await self.commands[name](self._channel(channel_id), argument)
         except Exception as error:
             logger.exception("command /%s failed", name)
-            return f"/{name} failed: {error}"
+            reply = f"/{name} failed: {error}"
+        self._emit(channel_id, "command", source=source, command=name, argument=argument, reply=reply)
+        return reply
+
+    def attach(
+        self, channel_id: int | None = None, history: int = 0
+    ) -> tuple[list[dict[str, Any]], asyncio.Queue[dict[str, Any]]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
+        self._subscribers.add(queue)
+        items = [item for item in self.history if channel_id is None or item["channel_id"] == channel_id]
+        backlog = items[-history:] if history > 0 else []
+        return backlog, queue
+
+    def detach(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(queue)
+
+    def channels_info(self) -> list[dict[str, Any]]:
+        ids = sorted({*self.channels, *(int(key) for key in self.state["channels"] if key.isdigit())})
+        rows = []
+        for channel_id in ids:
+            live = self.channels.get(channel_id)
+            saved = self.state["channels"].get(str(channel_id), {})
+            rows.append(
+                {
+                    "channel_id": channel_id,
+                    "conversation_id": saved.get("conversation_id"),
+                    "busy": bool(live and live.busy),
+                }
+            )
+        return rows
+
+    def default_channel_id(self) -> int | None:
+        rows = self.channels_info()
+        return int(rows[0]["channel_id"]) if len(rows) == 1 else None
+
+    def _emit(self, channel_id: int, event: str, **payload: Any) -> dict[str, Any]:
+        self._seq += 1
+        item = {
+            "seq": self._seq,
+            "channel_id": channel_id,
+            "event": event,
+            "at": datetime.now(UTC).isoformat(),
+            **payload,
+        }
+        if self.history.maxlen:
+            self.history.append(item)
+        for queue in list(self._subscribers):
+            if queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(item)
+        return item
 
     def models(self, channel_id: int) -> list[str]:
         channel = self.channels.get(channel_id)
@@ -159,6 +226,7 @@ class Bridge:
                     await self._turn(channel, self._blocks(batch))
                 except Exception as error:
                     logger.exception("turn failed in channel %s", channel.id)
+                    self._emit(channel.id, "error", message=str(error))
                     await self.chat.send(channel.id, f"The agent failed: {error}")
 
     async def _steer(self, channel: Channel, incoming: Incoming) -> bool:
@@ -200,6 +268,9 @@ class Bridge:
                         raise DushaError(str(event.get("message") or "the turn failed"))
                     elif kind == "done":
                         text = str(event.get("text") or "")
+                    if kind:
+                        payload = {key: value for key, value in event.items() if key != "event"}
+                        self._emit(channel.id, str(kind), **payload, proactive=proactive)
         finally:
             channel.busy = False
         if text:
@@ -327,6 +398,7 @@ class Bridge:
                 sent = await self._turn(channel, blocks, proactive=True)
             except Exception as error:
                 logger.exception("proactive turn failed in channel %s", channel.id)
+                self._emit(channel.id, "error", message=str(error), proactive=True)
                 await self.dusha.ack(event["id"], "failed", error=str(error))
                 return
         if sent:

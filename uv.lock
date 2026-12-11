@@ -345,6 +345,7 @@ name = "dusha-acp-worker"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "discord-py" },
     { name = "httpx" },
 ]
@@ -360,6 +361,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10,<4" },
     { name = "discord-py", specifier = ">=2.4,<3" },
     { name = "httpx", specifier = ">=0.27,<1" },
 ]
