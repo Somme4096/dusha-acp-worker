@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import shutil
 import socket
+from pathlib import Path
 
 import aiohttp
 import httpx
@@ -292,8 +295,10 @@ async def test_multiple_clients_read_and_write_simultaneously(harness):
                     assert cmd.json()["reply"].startswith("Running on ")
 
                 await harness.until(
-                    lambda: sum(1 for item in sse_events if item.get("event") == "done") == 3
-                    and sum(1 for item in ws_events if item.get("event") == "done") == 3
+                    lambda: (
+                        sum(1 for item in sse_events if item.get("event") == "done") == 3
+                        and sum(1 for item in ws_events if item.get("event") == "done") == 3
+                    )
                 )
             finally:
                 sse_task.cancel()
@@ -327,6 +332,7 @@ async def test_second_client_steers_active_turn_over_http(harness):
 
     async with aiohttp.ClientSession() as session:
         async with session.ws_connect(f"{base}/ws", headers=headers) as ws:
+
             async def reader() -> None:
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
@@ -370,3 +376,107 @@ async def test_server_binds_tailscale_ips_with_dusha_auth(harness):
         )
         assert response.status_code == 200
     await harness.until(lambda: harness.chat.texts() == ["echo: over tailscale"])
+
+
+FISH_FUNCTIONS = Path(__file__).resolve().parents[1] / "fish" / "functions"
+
+
+async def _acp(process: asyncio.subprocess.Process, message: dict) -> list[dict]:
+    process.stdin.write(json.dumps(message).encode() + b"\n")
+    await process.stdin.drain()
+    seen: list[dict] = []
+    while True:
+        line = await asyncio.wait_for(process.stdout.readline(), 15)
+        assert line, f"dusha-acp exited early, seen={seen}"
+        seen.append(json.loads(line))
+        if seen[-1].get("id") == message["id"]:
+            return seen
+
+
+async def test_fish_function_speaks_acp_over_stdio_to_the_worker(harness):
+    if not (shutil.which("fish") and shutil.which("jq") and shutil.which("curl")):
+        pytest.skip("fish, jq and curl are needed")
+    _, server = await harness.start_server()
+    env = {
+        **os.environ,
+        "DUSHA_TOKEN": "secret",
+        "DUSHA_WORKER_URL": server.urls[0],
+        "DUSHA_ACP_CHANNEL": str(DM),
+    }
+    process = await asyncio.create_subprocess_exec(
+        "fish",
+        "--no-config",
+        "--init-command",
+        f"set fish_function_path {FISH_FUNCTIONS} $fish_function_path",
+        "-c",
+        "dusha-acp",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    try:
+        [init] = await _acp(
+            process, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+        )
+        assert init["result"]["agentCapabilities"]["loadSession"] is True
+
+        [new] = await _acp(
+            process,
+            {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/", "mcpServers": []}},
+        )
+        assert new["result"]["sessionId"] == str(DM)
+
+        prompt = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {"sessionId": str(DM), "prompt": [{"type": "text", "text": "use a tool"}]},
+        }
+        replies = await _acp(process, prompt)
+        updates = [item["params"]["update"] for item in replies if item.get("method") == "session/update"]
+        assert [item["sessionUpdate"] for item in updates][-1] == "agent_message_chunk"
+        assert any(item["sessionUpdate"] == "tool_call" and item["title"] == "read" for item in updates)
+        assert replies[-1]["result"] == {"stopReason": "end_turn"}
+        await harness.until(lambda: harness.chat.texts() == ["found it"])
+
+        [help_reply] = [
+            item
+            for item in await _acp(
+                process,
+                {
+                    **prompt,
+                    "id": 4,
+                    "params": {**prompt["params"], "prompt": [{"type": "text", "text": "/help"}]},
+                },
+            )
+            if item.get("method") == "session/update"
+        ]
+        assert "/new" in help_reply["params"]["update"]["content"]["text"]
+
+        process.stdin.write(
+            json.dumps(
+                {
+                    **prompt,
+                    "id": 5,
+                    "params": {**prompt["params"], "prompt": [{"type": "text", "text": "be slow"}]},
+                }
+            ).encode()
+            + b"\n"
+        )
+        await process.stdin.drain()
+        await harness.until(lambda: harness.records("prompt")[-1]["text"] == "be slow")
+        process.stdin.write(
+            json.dumps(
+                {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": str(DM)}}
+            ).encode()
+            + b"\n"
+        )
+        await process.stdin.drain()
+        while True:
+            item = json.loads(await asyncio.wait_for(process.stdout.readline(), 15))
+            if item.get("id") == 5:
+                assert item["result"] == {"stopReason": "cancelled"}
+                break
+    finally:
+        process.stdin.close()
+        await asyncio.wait_for(process.wait(), 20)

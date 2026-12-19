@@ -95,6 +95,18 @@ When [voice](https://github.com/Somme4096/dusha-plugin-collections/tree/main/voi
 
 When `server.enabled` is true, external clients can read and write alongside Discord over HTTP/SSE (`GET /events`, `POST /send`, `POST /channels/{id}/send`, `GET /channels`) or WebSocket (`GET /ws`). Authentication inherits the `dusha` token (`X-Companion-Token` or `Authorization: Bearer <token>`), while `GET /health` stays public. Non-loopback binds (including `"tailscale"`) require a resolved `dusha` token.
 
+## ACP over stdio from fish
+
+[fish/functions/dusha-acp.fish](fish/functions/dusha-acp.fish) is an ACP agent over stdin and stdout for clients that launch an agent by command. It needs `fish`, `bash`, `curl`, and `jq` 1.7 or newer, and talks to the multi-client server above. Copy it to `~/.config/fish/functions/` and point the client at `fish -c dusha-acp`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DUSHA_TOKEN` | | The `dusha` token the server inherits. |
+| `DUSHA_WORKER_URL` | `http://127.0.0.1:8768` | The worker server, a Tailscale address works too. |
+| `DUSHA_ACP_CHANNEL` | | The channel to attach to. Optional when the worker knows exactly one channel. |
+
+The session id is the channel id. `session/prompt` sends your message as a client of that channel and streams its `chunk`, `tool`, and `done` events back as `session/update` notifications. `session/cancel` sends `/stop`, `session/set_mode` sends `/plan` or `/build`, and `session/set_config_option` with `model` sends `/model`. A prompt that is a worker command, such as `/where`, is answered with its reply.
+
 ## Develop
 
 The tests start a real dusha hub with the `acp` plugin from a [dusha-plugin-collections](https://github.com/Somme4096/dusha-plugin-collections) checkout next to this one, or from `DUSHA_PLUGINS_DIR`.
